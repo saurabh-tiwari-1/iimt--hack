@@ -8,9 +8,32 @@ const { GoogleGenAI } = require('@google/genai');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Middleware
-app.use(cors());
-app.use(express.json());
+const allowedOrigins = (process.env.CORS_ORIGINS ||
+  'http://localhost:5500,http://127.0.0.1:5500')
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean);
+
+const SUPPORTED_LEVELS = new Set([
+  'class6', 'class7', 'class8', 'class9',
+  'class10', 'class11', 'class12', 'jee'
+]);
+const MAX_MESSAGE_LENGTH = 4000;
+const MAX_HISTORY_MESSAGES = 10;
+
+// API requests from browser clients are limited to configured origins.
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origin is not allowed by CORS'));
+  },
+  methods: ['GET', 'POST'],
+  allowedHeaders: ['Content-Type']
+}));
+
+app.use(express.json({ limit: '64kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Check API Key
@@ -42,33 +65,67 @@ function getSystemPrompt(level) {
 // Chat Endpoint
 app.post('/chat', async (req, res) => {
   try {
-    const { message, level, history = [] } = req.body;
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return res.status(400).json({ error: 'A JSON request body is required' });
+    }
 
-    if (!message) {
-      return res.status(400).json({ error: "Message is required" });
+    const { message, history = [] } = body;
+    const level = body.level ?? 'class6';
+
+    if (typeof message !== 'string' || !message.trim()) {
+      return res.status(400).json({ error: 'Message is required' });
+    }
+
+    const trimmedMessage = message.trim();
+    if (trimmedMessage.length > MAX_MESSAGE_LENGTH) {
+      return res.status(400).json({
+        error: `Message must be at most ${MAX_MESSAGE_LENGTH} characters`
+      });
+    }
+
+    if (typeof level !== 'string' || !SUPPORTED_LEVELS.has(level)) {
+      return res.status(400).json({ error: 'Unsupported learning level' });
+    }
+
+    if (!Array.isArray(history) || history.length > MAX_HISTORY_MESSAGES) {
+      return res.status(400).json({
+        error: `History must contain at most ${MAX_HISTORY_MESSAGES} messages`
+      });
     }
 
     const contents = [];
-
-    // Add history
-    history.forEach(msg => {
-      if (msg.role === 'user' || msg.role === 'assistant') {
-        contents.push({
-          role: msg.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: msg.content }]
+    for (const item of history) {
+      if (
+        !item ||
+        typeof item !== 'object' ||
+        Array.isArray(item) ||
+        !['user', 'assistant'].includes(item.role) ||
+        typeof item.content !== 'string' ||
+        item.content.length > MAX_MESSAGE_LENGTH
+      ) {
+        return res.status(400).json({
+          error: 'Each history item must contain a valid role and text content of at most 4000 characters'
         });
       }
-    });
 
-    // Add current message
+      const historyText = item.content.trim();
+      if (historyText) {
+        contents.push({
+          role: item.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: historyText }]
+        });
+      }
+    }
+
     contents.push({
       role: 'user',
-      parts: [{ text: message }]
+      parts: [{ text: trimmedMessage }]
     });
 
     // Call Gemini
     const response = await ai.models.generateContent({
-      model: 'gemini-1.5-flash',        // Stable model
+      model: 'gemini-3.8-flash',
       contents: contents,
       config: {
         systemInstruction: getSystemPrompt(level),
